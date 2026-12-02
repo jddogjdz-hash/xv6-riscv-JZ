@@ -383,6 +383,7 @@ sys_open(void)
   f->ip = ip;
   f->readable = !(omode & O_WRONLY);
   f->writable = (omode & O_WRONLY) || (omode & O_RDWR);
+  f->append = (omode & O_APPEND) != 0;
 
   if ((omode & O_TRUNC) && ip->type == T_FILE) {
     itrunc(ip);
@@ -527,4 +528,307 @@ sys_pipe(void)
     return -1;
   }
   return 0;
+}
+
+
+// ---------------------------------------------------------------- rename
+//
+// rename(old, new) moves the directory entry old to new in ONE log
+// transaction, so after a crash the disk shows either the old name or
+// the new one, never both and never neither.
+//
+// Lock-ordering rule (the PA5 report has the full argument):
+//
+//   1. renamelock, a global sleeplock, is taken first, BEFORE
+//      begin_op(), and held for the whole rename. So at most one
+//      rename runs at a time, and the shape of the directory tree
+//      (which directory is inside which) can only be changed by the
+//      rename that holds it. mkdir and unlink only add or remove
+//      leaves, so they never change who is an ancestor of whom.
+//   2. Inode locks are taken ancestor before descendant, the order
+//      namex (one lock at a time), create and unlink (parent, then
+//      child) already use. Concretely:
+//        - the two parent directories: if one is an ancestor of the
+//          other, the ancestor first; otherwise old's parent first
+//          (only the one rename holding renamelock can ever hold two
+//          unrelated directories, so any fixed order between them
+//          is safe);
+//        - then the source inode, then the target inode.
+//      Before any of these locks is taken, the checks guarantee that
+//      the source is not new's parent or one of its ancestors (that
+//      would make a cycle) and that the target is not old's parent
+//      or one of its ancestors (rename("d/e/f", "d")), so we never
+//      lock an ancestor of an inode we already hold.
+//
+// Lookups are done first holding one lock at a time (to learn the
+// inodes, their types and how they are related), then repeated under
+// all the locks. If an entry changed in between (a concurrent unlink
+// or create), everything is released and the rename starts over.
+// Nothing is written until every check has passed, so every failure
+// path leaves the file system unchanged.
+
+static struct sleeplock renamelock;
+
+void
+renameinit(void)
+{
+  initsleeplock(&renamelock, "rename");
+}
+
+// Return 1 if directory anc is dp itself or one of dp's ancestors,
+// 0 if it is not, and -1 if the walk reached a directory that has
+// been removed. Holds one inode lock at a time, like namex, and the
+// caller holds no inode locks. The caller holds renamelock, so no
+// ".." entry can change during the walk, and every live directory's
+// parent stays live (a directory with a subdirectory is not empty,
+// so it cannot be unlinked).
+static int
+isancestor(struct inode *anc, struct inode *dp)
+{
+  struct inode *ip, *next;
+  int r = 0;
+
+  ip = idup(dp);
+  for (;;) {
+    if (ip == anc) {
+      r = 1;
+      break;
+    }
+    if (ip->inum == ROOTINO)
+      break;
+    ilock(ip);
+    if (ip->type != T_DIR || ip->nlink == 0) {
+      iunlock(ip);
+      r = -1;
+      break;
+    }
+    next = dirlookup(ip, "..", 0);
+    iunlock(ip);
+    if (next == 0) {
+      r = -1;
+      break;
+    }
+    iput(ip);
+    ip = next;
+  }
+  iput(ip);
+  return r;
+}
+
+// Look up name in directory dp, holding only dp's lock.
+static struct inode *
+lookup1(struct inode *dp, char *name)
+{
+  struct inode *ip = 0;
+
+  ilock(dp);
+  if (dp->type == T_DIR && dp->nlink > 0)
+    ip = dirlookup(dp, name, 0);
+  iunlock(dp);
+  return ip;
+}
+
+// Type of ip, holding only ip's lock. The type of an inode cannot
+// change while we hold a reference to it.
+static short
+itype1(struct inode *ip)
+{
+  short t;
+
+  ilock(ip);
+  t = ip->type;
+  iunlock(ip);
+  return t;
+}
+
+// Write one directory entry (name -> inum) at offset off of dp.
+static int
+setdirent(struct inode *dp, uint off, char *name, uint inum)
+{
+  struct dirent de;
+
+  memset(&de, 0, sizeof(de));
+  if (name)
+    strncpy(de.name, name, DIRSIZ);
+  de.inum = inum;
+  if (writei(dp, 0, (uint64)&de, off, sizeof(de)) != sizeof(de))
+    return -1;
+  return 0;
+}
+
+uint64
+sys_rename(void)
+{
+  char old[MAXPATH], new[MAXPATH], oname[DIRSIZ], nname[DIRSIZ];
+  struct inode *odp = 0, *ndp = 0, *ip = 0, *tp = 0, *x;
+  struct inode *first = 0, *second = 0;
+  uint ooff, noff, dotdot = 0;
+  short itype, ttype;
+  int r = -1, a, isdir, moving;
+
+  if (argstr(0, old, MAXPATH) < 0 || argstr(1, new, MAXPATH) < 0)
+    return -1;
+
+  acquiresleep(&renamelock); // before begin_op: never wait for it inside a transaction
+  begin_op();                // ONE transaction for the whole rename
+
+  if ((odp = nameiparent(old, oname)) == 0 || (ndp = nameiparent(new, nname)) == 0)
+    goto out;                // a parent does not exist (or path was "/")
+  if (namecmp(oname, ".") == 0 || namecmp(oname, "..") == 0 ||
+      namecmp(nname, ".") == 0 || namecmp(nname, "..") == 0)
+    goto out;
+  if (odp->dev != ndp->dev)
+    goto out;
+
+retry:
+  // ---- Phase 1: look up and check, holding one lock at a time ----
+  if ((ip = lookup1(odp, oname)) == 0)
+    goto out;                // old does not exist
+  tp = lookup1(ndp, nname);  // may be 0: new does not exist
+  if (tp == ip) {            // the same name, or two hard links
+    r = 0;                   // success, and nothing changes
+    goto out;
+  }
+  itype = itype1(ip);
+  isdir = (itype == T_DIR);
+  if (tp) {
+    ttype = itype1(tp);
+    if (isdir != (ttype == T_DIR))
+      goto out;              // file onto directory or directory onto file
+  }
+  if (isdir) {
+    // new must not be inside old's own subtree: that would cut a
+    // cycle off from the tree. Covers rename("a", "a/b/c") and
+    // rename("a", "a/b") (ndp == ip).
+    if (isancestor(ip, ndp) != 0)
+      goto out;
+    // A target directory that is old's parent or above it is not
+    // empty, and must never be locked after odp.
+    if (tp && isancestor(tp, odp) != 0)
+      goto out;
+  }
+  // (A file target is never anyone's ancestor. A file source onto a
+  // directory, e.g. rename("d/e/f", "d"), already failed above on
+  // types, before we tried to lock anything.)
+
+  // ---- Phase 2: lock ancestor first, then repeat the lookups ----
+  first = odp;
+  second = ndp;
+  if (odp != ndp) {
+    if ((a = isancestor(ndp, odp)) < 0)
+      goto out;
+    if (a) {                 // new's parent is above old's parent
+      first = ndp;
+      second = odp;
+    }
+  }
+  ilock(first);
+  if (second != first)
+    ilock(second);
+
+  if (odp->nlink == 0 || ndp->nlink == 0)
+    goto unlock_parents;     // a parent directory was removed meanwhile
+  x = dirlookup(odp, oname, &ooff);
+  if (x != ip) {             // old's entry changed since phase 1
+    if (x == 0)
+      goto unlock_parents;   // old was removed: rename fails
+    iput(x);
+    goto changed;
+  }
+  iput(x);
+  x = dirlookup(ndp, nname, &noff);
+  if (x)
+    iput(x);
+  if (x != tp)               // new appeared, vanished or was replaced
+    goto changed;
+
+  ilock(ip);                 // children after both parents
+  if (tp)
+    ilock(tp);
+
+  // ---- last checks that need the children locked ----
+  moving = isdir && odp != ndp;
+  if (isdir && tp && !isdirempty(tp))
+    goto unlock_all;         // directory onto non-empty directory
+#ifdef NLINK_MAX
+  if (moving && !tp && ndp->nlink >= NLINK_MAX)
+    goto unlock_all;         // ip's ".." would overflow ndp->nlink
+#endif
+  if (moving) {
+    if ((x = dirlookup(ip, "..", &dotdot)) == 0)
+      goto unlock_all;
+    iput(x);
+  }
+
+  // ---- modify: every check has passed ----
+  // Add before remove: the only step that can fail (dirlink running
+  // out of disk blocks) comes before anything else has changed.
+  if (tp == 0) {
+    if (dirlink(ndp, nname, ip->inum) < 0)
+      goto unlock_all;
+  } else {
+    // overwrite the target's entry in place: new never disappears
+    if (setdirent(ndp, noff, nname, ip->inum) < 0)
+      panic("rename: overwrite");
+  }
+  if (setdirent(odp, ooff, 0, 0) < 0)
+    panic("rename: remove");
+
+  if (tp) {
+    // The replaced inode loses one link. An empty directory's only
+    // link is its name (xv6 does not count "."), so a replaced
+    // directory drops to 0, and ndp loses the link from its "..".
+    tp->nlink--;
+    if (isdir)
+      ndp->nlink--;
+    iupdate(tp);
+  }
+  if (moving) {
+    // ip's ".." now names its new parent
+    if (setdirent(ip, dotdot, "..", ndp->inum) < 0)
+      panic("rename: dotdot");
+    odp->nlink--;
+    ndp->nlink++;
+  }
+  iupdate(odp);
+  if (ndp != odp)
+    iupdate(ndp);
+  // ip->nlink does not change: one name removed, one name added.
+  r = 0;
+
+unlock_all:
+  if (tp)
+    iunlock(tp);
+  iunlock(ip);
+unlock_parents:
+  if (second != first)
+    iunlock(second);
+  iunlock(first);
+out:
+  // If tp lost its last link and has no open descriptors, iput frees
+  // it here, inside the same transaction.
+  if (tp)
+    iput(tp);
+  if (ip)
+    iput(ip);
+  if (odp)
+    iput(odp);
+  if (ndp)
+    iput(ndp);
+  end_op();
+  releasesleep(&renamelock);
+  return r;
+
+changed:
+  // Someone changed an entry between phase 1 and phase 2. Nothing
+  // has been written; drop everything and start over.
+  if (second != first)
+    iunlock(second);
+  iunlock(first);
+  iput(ip);
+  ip = 0;
+  if (tp)
+    iput(tp);
+  tp = 0;
+  goto retry;
 }

@@ -159,6 +159,13 @@ filewrite(struct file *f, uint64 addr, int n)
 
       begin_op();
       ilock(f->ip);
+      // O_APPEND: find the end of file at EVERY write (not once at
+      // open), and do it while holding the inode lock, so that no
+      // other writer can change ip->size between reading it and
+      // writing there. Reading the size and writing the data are one
+      // critical section, so a chunk-sized append is atomic.
+      if (f->append)
+        f->off = f->ip->size;
       if ((r = writei(f->ip, 1, addr + i, f->off, n1)) > 0)
         f->off += r;
       iunlock(f->ip);
