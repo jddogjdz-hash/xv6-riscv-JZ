@@ -152,6 +152,18 @@ filewrite(struct file *f, uint64 addr, int n)
     // and 2 blocks of slop for non-aligned writes.
     int max = ((MAXOPBLOCKS - 1 - 1 - 2) / 2) * BSIZE;
     int i = 0;
+
+    // Extra credit: an O_APPEND write of ANY size lands as one
+    // contiguous piece. Holding ilock across chunks would deadlock
+    // (begin_op for the next chunk can wait for a commit that waits
+    // for another op that is waiting for our ilock), so appenders
+    // instead serialize on a separate per-inode lock, alock, taken
+    // before begin_op. Lock order: alock -> begin_op -> ilock. No one
+    // takes alock inside a transaction or while holding an inode
+    // lock, so this cannot deadlock with ordinary writers.
+    if (f->append)
+      acquiresleep(&f->ip->alock);
+
     while (i < n) {
       int n1 = n - i;
       if (n1 > max)
@@ -164,7 +176,9 @@ filewrite(struct file *f, uint64 addr, int n)
       // other writer can change ip->size between reading it and
       // writing there. Reading the size and writing the data are one
       // critical section, so a chunk-sized append is atomic.
-      if (f->append)
+      // The end of file is read once, at the first chunk (under ilock);
+      // later chunks continue right after the previous one.
+      if (f->append && i == 0)
         f->off = f->ip->size;
       if ((r = writei(f->ip, 1, addr + i, f->off, n1)) > 0)
         f->off += r;
@@ -177,6 +191,8 @@ filewrite(struct file *f, uint64 addr, int n)
       }
       i += r;
     }
+    if (f->append)
+      releasesleep(&f->ip->alock);
     ret = (i == n ? n : -1);
   } else {
     panic("filewrite");
